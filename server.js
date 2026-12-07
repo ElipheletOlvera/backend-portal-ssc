@@ -4,24 +4,32 @@ import mongoose from "mongoose";
 
 const app = express();
 
-// Permitir peticiones desde tu sitio en GitHub Pages
 app.use(cors({ origin: "*" }));
 app.use(express.json());
 
-// Conexión a MongoDB Atlas mediante variable de entorno
 const MONGODB_URI = process.env.MONGODB_URI;
 
 mongoose.connect(MONGODB_URI)
   .then(() => console.log("Conectado exitosamente a MongoDB Atlas"))
   .catch((err) => console.error("Error al conectar a MongoDB Atlas:", err));
 
-// Esquemas de MongoDB
+function obtenerDiaLocal(fecha = new Date()) {
+  // Devuelve YYYY-MM-DD en hora de México para evitar desfases con UTC
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Mexico_City",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(fecha);
+}
+
 const AccesoSchema = new mongoose.Schema({
   nombre: { type: String, required: true },
   edad: { type: Number, required: true },
   genero: { type: String, required: true },
   dispositivo: { type: String, required: true },
   ip: { type: String, required: true },
+  dia: { type: String, required: true, index: true },
   fechaAcceso: { type: Date, default: Date.now }
 });
 
@@ -41,7 +49,6 @@ function obtenerIp(req) {
   return req.socket?.remoteAddress || "desconocida";
 }
 
-// Ruta para registrar accesos con validación de 48h
 app.post("/api/acceso", async (req, res) => {
   try {
     const { nombre, edad, genero, dispositivo } = req.body;
@@ -51,9 +58,10 @@ app.post("/api/acceso", async (req, res) => {
     }
 
     const ip = obtenerIp(req);
-    const hace48Horas = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    const ahora = new Date();
+    const dia = obtenerDiaLocal(ahora);
+    const hace48Horas = new Date(ahora.getTime() - 48 * 60 * 60 * 1000);
 
-    // Buscar si esta IP accedió en las últimas 48 horas
     const registroReciente = await Acceso.findOne({
       ip,
       fechaAcceso: { $gte: hace48Horas }
@@ -64,19 +72,20 @@ app.post("/api/acceso", async (req, res) => {
       return res.json({
         ok: true,
         registradoNuevo: false,
+        dia: registroReciente.dia || dia,
         mensaje: "Acceso concedido. Tu IP ya se encuentra registrada dentro de las últimas 48 horas.",
         totalAccesos: docContador?.total || 0
       });
     }
 
-    // Si pasaron 48 horas o es primera vez, registrar y sumar al contador
     await Acceso.create({
       nombre,
       edad: Number(edad),
       genero,
       dispositivo: dispositivo || req.headers["user-agent"] || "Desconocido",
       ip,
-      fechaAcceso: new Date()
+      dia,
+      fechaAcceso: ahora
     });
 
     const docContadorActualizado = await Contador.findByIdAndUpdate(
@@ -88,6 +97,7 @@ app.post("/api/acceso", async (req, res) => {
     return res.status(201).json({
       ok: true,
       registradoNuevo: true,
+      dia,
       mensaje: "Registro completado con éxito.",
       totalAccesos: docContadorActualizado.total
     });
