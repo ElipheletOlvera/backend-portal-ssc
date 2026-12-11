@@ -129,14 +129,20 @@ app.post("/api/acceso", async (req, res) => {
     });
 
     const totalDocumentos = await Acceso.countDocuments();
-    const docContadorActualizado = await Contador.findByIdAndUpdate(
-      "total_accesos",
-      {
-        $inc: { total: 1 },
-        $max: { total: totalDocumentos }
-      },
-      { new: true, upsert: true }
-    );
+    let docContadorActualizado = await Contador.findById("total_accesos");
+
+    if (!docContadorActualizado) {
+      docContadorActualizado = await Contador.create({
+        _id: "total_accesos",
+        total: totalDocumentos
+      });
+    } else {
+      docContadorActualizado.total = Math.max(
+        docContadorActualizado.total + 1,
+        totalDocumentos
+      );
+      await docContadorActualizado.save();
+    }
 
     return res.status(201).json({
       ok: true,
