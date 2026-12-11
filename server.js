@@ -4,14 +4,20 @@ import mongoose from "mongoose";
 
 const app = express();
 
+app.set("trust proxy", true);
 app.use(cors({ origin: "*" }));
 app.use(express.json());
 
 const MONGODB_URI = process.env.MONGODB_URI;
 
-mongoose.connect(MONGODB_URI)
-  .then(() => console.log("Conectado exitosamente a MongoDB Atlas"))
-  .catch((err) => console.error("Error al conectar a MongoDB Atlas:", err));
+if (!MONGODB_URI) {
+  console.error("Falta la variable de entorno MONGODB_URI.");
+} else {
+  mongoose
+    .connect(MONGODB_URI)
+    .then(() => console.log("Conectado exitosamente a MongoDB Atlas"))
+    .catch((err) => console.error("Error al conectar a MongoDB Atlas:", err));
+}
 
 function obtenerDiaLocal(fecha = new Date()) {
   // Devuelve YYYY-MM-DD en hora de México para evitar desfases con UTC
@@ -24,13 +30,13 @@ function obtenerDiaLocal(fecha = new Date()) {
 }
 
 const AccesoSchema = new mongoose.Schema({
-  nombre: { type: String, required: true },
+  nombre: { type: String, required: true, trim: true },
   edad: { type: Number, required: true },
-  genero: { type: String, required: true },
-  dispositivo: { type: String, required: true },
-  ip: { type: String, required: true },
+  genero: { type: String, required: true, trim: true },
+  dispositivo: { type: String, required: true, trim: true },
+  ip: { type: String, required: true, trim: true, index: true },
   dia: { type: String, required: true, index: true },
-  fechaAcceso: { type: Date, default: Date.now }
+  fechaAcceso: { type: Date, default: Date.now, index: true }
 });
 
 const ContadorSchema = new mongoose.Schema({
@@ -46,15 +52,32 @@ function obtenerIp(req) {
   if (typeof forwarded === "string" && forwarded.length > 0) {
     return forwarded.split(",")[0].trim();
   }
-  return req.socket?.remoteAddress || "desconocida";
+  return req.ip || req.socket?.remoteAddress || "desconocida";
 }
+
+app.get("/", (req, res) => {
+  res.status(200).json({ ok: true, servicio: "backend-portal-ssc" });
+});
 
 app.post("/api/acceso", async (req, res) => {
   try {
-    const { nombre, edad, genero, dispositivo } = req.body;
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({
+        ok: false,
+        mensaje: "Base de datos no conectada. Revisa MONGODB_URI y la conexión a Atlas."
+      });
+    }
 
-    if (!nombre || !edad || !genero) {
-      return res.status(400).json({ ok: false, mensaje: "Nombre, edad y género son requeridos." });
+    const { nombre, edad, genero, dispositivo } = req.body;
+    const nombreLimpio = typeof nombre === "string" ? nombre.trim() : "";
+    const edadNum = Number(edad);
+    const generoLimpio = typeof genero === "string" ? genero.trim() : "";
+
+    if (!nombreLimpio || !Number.isFinite(edadNum) || edadNum <= 0 || !generoLimpio) {
+      return res.status(400).json({
+        ok: false,
+        mensaje: "Nombre, edad válida y género son requeridos."
+      });
     }
 
     const ip = obtenerIp(req);
@@ -62,35 +85,56 @@ app.post("/api/acceso", async (req, res) => {
     const dia = obtenerDiaLocal(ahora);
     const hace48Horas = new Date(ahora.getTime() - 48 * 60 * 60 * 1000);
 
+    // Verifica si esta IP ya quedó registrada dentro de las últimas 48 horas
     const registroReciente = await Acceso.findOne({
       ip,
       fechaAcceso: { $gte: hace48Horas }
     });
 
     if (registroReciente) {
-      const docContador = await Contador.findById("total_accesos");
-      return res.json({
+      let docContador = await Contador.findById("total_accesos");
+      const totalDocumentos = await Acceso.countDocuments();
+
+      if (!docContador) {
+        docContador = await Contador.create({
+          _id: "total_accesos",
+          total: totalDocumentos
+        });
+      } else if (docContador.total < totalDocumentos) {
+        docContador.total = totalDocumentos;
+        await docContador.save();
+      }
+
+      // Permite el acceso sin crear otro documento ni incrementar el contador
+      return res.status(200).json({
         ok: true,
         registradoNuevo: false,
         dia: registroReciente.dia || dia,
-        mensaje: "Acceso concedido. Tu IP ya se encuentra registrada dentro de las últimas 48 horas.",
-        totalAccesos: docContador?.total || 0
+        mensaje: "Acceso concedido. Tu IP ya está registrada dentro de las últimas 48 horas.",
+        totalAccesos: docContador.total
       });
     }
 
     await Acceso.create({
-      nombre,
-      edad: Number(edad),
-      genero,
-      dispositivo: dispositivo || req.headers["user-agent"] || "Desconocido",
+      nombre: nombreLimpio,
+      edad: edadNum,
+      genero: generoLimpio,
+      dispositivo:
+        typeof dispositivo === "string" && dispositivo.trim()
+          ? dispositivo.trim()
+          : req.headers["user-agent"] || "Desconocido",
       ip,
       dia,
       fechaAcceso: ahora
     });
 
+    const totalDocumentos = await Acceso.countDocuments();
     const docContadorActualizado = await Contador.findByIdAndUpdate(
       "total_accesos",
-      { $inc: { total: 1 } },
+      {
+        $inc: { total: 1 },
+        $max: { total: totalDocumentos }
+      },
       { new: true, upsert: true }
     );
 
@@ -102,8 +146,11 @@ app.post("/api/acceso", async (req, res) => {
       totalAccesos: docContadorActualizado.total
     });
   } catch (error) {
-    console.error("Error en servidor:", error);
-    return res.status(500).json({ ok: false, mensaje: "Error interno al procesar registro." });
+    console.error("Error en POST /api/acceso:", error);
+    return res.status(500).json({
+      ok: false,
+      mensaje: "Error interno al procesar registro."
+    });
   }
 });
 
